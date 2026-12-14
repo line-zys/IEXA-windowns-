@@ -84,15 +84,13 @@ jobs:
       # The prebuilt desktop-agent in desktop-agent/publish is already committed,
       # so no dotnet publish step is needed.
       #
-      # PSModulePath must be reset: the runner prepends PowerShell 7's module
-      # directory, and download_electron.js shells out to powershell.exe 5.1 to
-      # Expand-Archive. With the polluted path, 5.1 loads PS7's
-      # Microsoft.PowerShell.Archive, which calls the three-argument
-      # ExtractToDirectory overload that .NET Framework 4.8 does not have:
-      # "Cannot find an overload for ExtractToDirectory and the argument count: 3".
+      # Note on Expand-Archive: download_electron.js used to shell out to
+      # Windows PowerShell 5.1's Expand-Archive. On the windows-* runners 5.1
+      # resolves that cmdlet to the PowerShell 7 Archive module and fails with
+      # "Cannot find an overload for ExtractToDirectory and the argument count:
+      # 3". Overriding PSModulePath did not help, so the script now calls
+      # [System.IO.Compression.ZipFile]::ExtractToDirectory directly instead.
       - name: Assemble distribution
-        env:
-          PSModulePath: C:\Windows\system32\WindowsPowerShell\v1.0\Modules\
         run: node build-dist.js
 
       # Must stay on Windows PowerShell 5.1: the script loads
@@ -101,9 +99,6 @@ jobs:
       # Both exist on the runner image; build-installer.bat invokes it the same way.
       - name: Build self-extracting installer
         shell: powershell
-        env:
-          # Same reason as above: keep 5.1 away from PowerShell 7's modules.
-          PSModulePath: C:\Windows\system32\WindowsPowerShell\v1.0\Modules\
         run: |
           $ErrorActionPreference = 'Stop'
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\create-installer.ps1 -SourceDir 'release\IEXA' -OutputExe 'release\IEXA-Setup.exe'

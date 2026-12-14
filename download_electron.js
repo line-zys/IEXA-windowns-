@@ -106,8 +106,18 @@ async function installRuntime(archive, expected, sumsURL) {
   if (fs.existsSync(staging)) throw Error(`Staging path already exists: ${staging}`);
   try {
     // Environment variables carry literal paths, never shell-composed path expressions.
+    //
+    // Deliberately NOT Expand-Archive: that cmdlet lives in the
+    // Microsoft.PowerShell.Archive module, and on images where PowerShell 7's
+    // module directory is reachable from Windows PowerShell 5.1 (e.g. the
+    // GitHub windows-* runners prepend it to PSModulePath), 5.1 loads PS7's
+    // Archive module and dies with "Cannot find an overload for
+    // ExtractToDirectory and the argument count: 3" — .NET Framework 4.8 has
+    // only the two-argument overload. Calling ZipFile directly uses whatever
+    // .NET the host PowerShell is bound to, so module resolution cannot break it.
     const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-      "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath $env:IEXA_ARCHIVE -DestinationPath $env:IEXA_EXTRACT"],
+      "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+      '[System.IO.Compression.ZipFile]::ExtractToDirectory($env:IEXA_ARCHIVE, $env:IEXA_EXTRACT)'],
       { windowsHide: true, stdio: 'inherit', env: { ...process.env, IEXA_ARCHIVE: archive, IEXA_EXTRACT: staging } });
     if (result.error || result.status !== 0) throw result.error || Error('Electron extraction failed');
     for (const required of ['electron.exe', 'resources/default_app.asar', 'locales/en-US.pak', 'icudtl.dat']) {
