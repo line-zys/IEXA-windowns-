@@ -1,0 +1,128 @@
+name: Build Windows
+
+# Manual runs, pushes to main, and release tags (v1.2.0 style).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.video/**'
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # build-dist.js and download_electron.js both hard-refuse anything that is
+    # not Windows x64, so this must not move to a Linux or ARM runner.
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # .gitattributes declares LFS filters, but no tracked file is LFS-backed.
+          lfs: false
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # package.json engines: node >= 22.13.0
+          node-version: '22'
+          cache: npm
+
+      # postinstall runs scripts/vendor-renderer.cjs, which fails loudly on any
+      # package version that drifts from the lockfile.
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected package.json version: $version" >&2; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building IEXA-WIN $version"
+
+      # A tag that disagrees with package.json would publish a mislabelled asset.
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "Tag $tag does not match package.json ${{ steps.meta.outputs.version }}" >&2; exit 1
+          fi
+
+      # download_electron.js pulls a ~120 MB official runtime into
+      # %LOCALAPPDATA%\IEXA\electron-cache and re-verifies it against the
+      # published SHASUMS256 on every run, so a cache hit is safe: a mismatching
+      # archive is deleted and downloaded again. ~ expands to the runner's home.
+      - name: Cache Electron runtime archive
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/IEXA/electron-cache
+          key: electron-cache-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-cache-${{ runner.os }}-
+
+      # Runs, in order: vendor-renderer --check, tsc, official Electron download
+      # with SHA256 verification, node-pty rebuild + ABI probe, staging assembly,
+      # packaged-dependency import probes, then promote to release/IEXA.
+      # The prebuilt desktop-agent in desktop-agent/publish is already committed,
+      # so no dotnet publish step is needed.
+      - name: Assemble distribution
+        run: node build-dist.js
+
+      # Must stay on Windows PowerShell 5.1: the script loads
+      # System.IO.Compression.FileSystem by .NET Framework assembly name and
+      # calls the legacy csc.exe from Microsoft.NET\Framework64\v4.0.30319.
+      # Both exist on the runner image; build-installer.bat invokes it the same way.
+      - name: Build self-extracting installer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\create-installer.ps1 -SourceDir 'release\IEXA' -OutputExe 'release\IEXA-Setup.exe'
+          if ($LASTEXITCODE -ne 0) { throw "create-installer.ps1 exited with $LASTEXITCODE" }
+          if (-not (Test-Path 'release\IEXA-Setup.exe')) { throw 'Installer was not produced' }
+          $mb = [math]::Round((Get-Item 'release\IEXA-Setup.exe').Length / 1MB, 1)
+          "Installer size: $mb MB"
+
+      # IEXA-Setup.exe is the deliverable: the script already zipped release/IEXA
+      # into its payload, so re-zipping it here would only waste minutes.
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: IEXA-WIN-${{ steps.meta.outputs.version }}
+          path: |
+            release/IEXA-Setup.exe
+            release/IEXA/build-manifest.json
+          if-no-files-found: warn
+          # A self-extracting exe is already compressed.
+          compression-level: 0
+          retention-days: 14
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "release/IEXA-Setup.exe" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "IEXA-WIN ${{ steps.meta.outputs.version }}" \
+            --generate-notes
